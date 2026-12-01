@@ -33,7 +33,11 @@ time:
 
 ota:
   - platform: esphome
-    password: !secret ota_password
+    # Uploads are Noise-encrypted with the api: encryption key above (an empty
+    # block reuses it). Replaces the old `password:`, whose plaintext
+    # fallback ESPHome removes in 2027.3.0. Moving an existing device over:
+    # flash it once on 2026.9+ with `password:` still set, then switch.
+    encryption: {}
 
 web_server:
   port: 80
