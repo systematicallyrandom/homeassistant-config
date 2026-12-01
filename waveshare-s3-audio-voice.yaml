@@ -16,19 +16,33 @@
 #    Amplifier enable:  TCA9555 pin 8
 #    User keys:         TCA9555 pins 9 / 10 / 11
 #
-#  The codecs are the I2S clock masters (ESP32 I2S runs in "secondary" mode),
-#  so the ES8311 is forced into master mode. Pins were verified against a
-#  working community build for this exact board.
+#  The ESP32 is the I2S clock master, running the bus in full duplex (see the
+#  i2s_audio: block). Pins were verified against a working community build
+#  for this exact board.
+#
+#  Needs ESPHome 2026.11 or newer (i2s_audio full duplex).
 #
 #  Pairs with your shared `.common.yaml` (wifi / api / ota / logger /
 #  web_server / time:ha_time / uptime sensor / restart button), included below
 #  as a package. Only `wifi:` is *extended* here (power-save off, needed for
 #  glitch-free audio streaming); everything else comes from the package.
+#
+#  Running several of these? Move everything from `esphome:` down into a
+#  shared package file and give each device a short file that sets
+#  `name`, `friendly_name` and the accent_default* substitutions, then
+#  includes `.common.yaml` and that package.
 # =============================================================================
 
 substitutions:
-  name: "waveshare-s3-audio-voice-852a1c"
+  name: "waveshare-s3-audio-voice"
   friendly_name: "S3 Audio Voice"
+
+  # Default Assist ring colour (the "Assist Light Color" select in HA
+  # remembers any change). Set all four together.
+  accent_default:   "Blue"
+  accent_default_r: "0.00f"
+  accent_default_g: "0.40f"
+  accent_default_b: "1.00f"
 
   # --- pin map (edit only if your board revision differs) ---
   i2c_sda:   GPIO11
@@ -53,18 +67,17 @@ packages:
 esphome:
   name: ${name}
   friendly_name: ${friendly_name}
-  min_version: 2025.8.0
+  min_version: 2026.11.0
   on_boot:
     - priority: -100
       then:
         # Mute the DAC's analog output FIRST, before anything else touches
-        # I2C/I2S. The TCA9555 amp-enable switch below defaults ON
-        # (restore_mode: RESTORE_DEFAULT_ON) so the amp is always live --
-        # muting at the codec (ES8311 register, not a GPIO) is what actually
-        # silences boot-time / reconnect transients instead of letting them
-        # through as an audible pop.
+        # I2C/I2S. Note the amp switch below is now ALWAYS_OFF, so the analog
+        # path is dead at boot regardless -- this is belt and braces.
         - audio_dac.mute_on:
             id: dac_spk
+        - lambda: |-
+            id(dac_open) = false;
         # Light the ring FIRST so a bad ADC can't stop us reaching it.
         # Do NOT touch the ES7210 here: calling set_mic_gain() before the
         # codec is up (e.g. if it failed I2C init) dereferences an invalid
@@ -101,7 +114,7 @@ psram:
   mode: octal      # ESP32-S3R8 = octal PSRAM
   speed: 80MHz
 
-# --- Extend (not redefine) the package wifi: audio streaming needs PS off ---
+# --- Extend (not redefine) the common wifi: audio streaming needs PS off ---
 wifi:
   power_save_mode: none
 
@@ -124,25 +137,37 @@ tca9555:
     i2c_id: internal_i2c
     address: 0x20
 
-# Single full-duplex I2S bus with the ESP32 as master. The ESP drives
-# MCLK/BCLK/LRCK continuously, so the mic always has a valid clock at the
-# correct rate. The previous two-bus / ES8311-as-master topology could not be
-# timed reliably on current ESPHome and starved/overran the wake-word buffer.
+# Single I2S bus with the ESP32 as master, in TRUE full duplex (ESPHome
+# 2026.11 `full_duplex: true`). Mic and speaker channels are created once at
+# boot and run at the same time, so there is no more handing the peripheral
+# back and forth between micro_wake_word and playback.
+#
+# Full duplex requires the mic and speaker to match on sample_rate,
+# bits_per_sample, i2s_mode, use_apll and mclk_multiple. Everything runs at
+# 16 kHz / 16-bit (what micro_wake_word and Assist need; also the ES7210/ES8311
+# defaults). The cost: ALL output is 16 kHz too -- fine for TTS and chimes,
+# noticeably duller for music. The previous two-bus / ES8311-as-master
+# topology could not be timed reliably and starved the wake-word buffer.
 i2s_audio:
   - id: i2s_audio_bus
     i2s_mclk_pin: ${i2s_mclk}
     i2s_bclk_pin: ${i2s_bclk}
     i2s_lrclk_pin: ${i2s_lrclk}
+    full_duplex: true
 
 audio_adc:
   - platform: es7210
     id: adc_mic
     i2c_id: internal_i2c
+    sample_rate: ${sample_rate}
+    bits_per_sample: 16bit
 
 audio_dac:
   - platform: es8311
     id: dac_spk
     i2c_id: internal_i2c
+    sample_rate: ${sample_rate}
+    bits_per_sample: 16bit
 
 # =============================================================================
 #  Microphone / speaker / media player
@@ -154,6 +179,10 @@ microphone:
     i2s_audio_id: i2s_audio_bus
     adc_type: external
     pdm: false
+    # These five must match the speaker below (full-duplex requirement).
+    sample_rate: ${sample_rate}
+    bits_per_sample: 16bit
+    mclk_multiple: 256
 
 speaker:
   - platform: i2s_audio
@@ -162,16 +191,20 @@ speaker:
     i2s_audio_id: i2s_audio_bus
     dac_type: external
     audio_dac: dac_spk
-    # NO `timeout: never` here. On the single shared bus the speaker must
-    # release the I2S peripheral when idle, or the mic can never re-acquire it
-    # ("Driver failed to start", stuck retrying after the first reply).
+    sample_rate: ${sample_rate}
+    bits_per_sample: 16bit
+    mclk_multiple: 256
+    # Full duplex: the output channel only accepts audio that already matches
+    # this rate and channel count, so the mixer below is mono and the
+    # resamplers convert everything to 16 kHz first.
+    channel: mono
     buffer_duration: 100ms
 
   # Mixer lets TTS announcements duck media playback (VPE behaviour).
   - platform: mixer
     id: speaker_mixer
     output_speaker: i2s_speaker
-    num_channels: 2
+    num_channels: 1
     source_speakers:
       - id: announcement_mixing_input
         timeout: never
@@ -193,11 +226,15 @@ media_player:
       speaker: announcement_speaker
       format: FLAC
       num_channels: 1
-      sample_rate: 48000
+      # Ask HA for 16 kHz mono up front (the bus rate), so the ESP isn't
+      # downsampling 48 kHz streams itself. The resamplers stay as a safety net
+      # for local files at other rates.
+      sample_rate: 16000
     media_pipeline:
       speaker: media_speaker
       format: FLAC
-      sample_rate: 48000
+      num_channels: 1
+      sample_rate: 16000
     volume_increment: 0.05
     volume_min: 0.4
     volume_max: 0.85
@@ -206,23 +243,9 @@ media_player:
           id: media_mixing_input
           decibel_reduction: 20
           duration: 0.0s
-      # Shared I2S bus: give the announcement priority over wake-word
-      # listening instead of letting it retry against a busy bus. If the
-      # mic is only idle-listening for a wake word, this frees it instantly.
-      # If Assist is actually mid-conversation, don't yank the mic away from
-      # it — wait (with a safety timeout) for that to finish on its own.
-      - if:
-          condition:
-            microphone.is_capturing:
-          then:
-            - if:
-                condition: { micro_wake_word.is_running: }
-                then:
-                  - micro_wake_word.stop:
-            - wait_until:
-                condition:
-                  not: { voice_assistant.is_running: }
-                timeout: 10s
+    # (The half-duplex build stopped micro_wake_word here and in on_play so a
+    # pipeline could grab the bus. Full duplex keeps the mic running during
+    # playback, so the wake word now works over music and announcements.)
     on_state:
       - if:
           condition:
@@ -234,24 +257,68 @@ media_player:
                 id: media_mixing_input
                 decibel_reduction: 0
                 duration: 1.0s
-            # Announcement (or media) fully finished and Assist isn't using
-            # the mic — hand the shared bus back to wake-word listening.
+            # Safety net: if wake-word detection is somehow stopped once
+            # playback ends and Assist is idle, re-arm it.
             - if:
                 condition:
                   and:
                     - not: { micro_wake_word.is_running: }
                     - switch.is_off: mic_mute
+                    - not: { media_player.is_playing: }
                 then:
                   - micro_wake_word.start:
     files:
-      - id: snd_wake
-        file: https://github.com/esphome/home-assistant-voice-pe/raw/dev/sounds/wake_word_triggered.flac
       - id: snd_mute_on
         file: https://github.com/esphome/home-assistant-voice-pe/raw/dev/sounds/mute_switch_on.flac
       - id: snd_mute_off
         file: https://github.com/esphome/home-assistant-voice-pe/raw/dev/sounds/mute_switch_off.flac
       - id: snd_timer
         file: https://github.com/esphome/home-assistant-voice-pe/raw/dev/sounds/timer_finished.flac
+      - id: snd_wake
+        file: https://github.com/esphome/home-assistant-voice-pe/raw/dev/sounds/wake_word_triggered.flac
+
+# =============================================================================
+#  Analog output gate
+# =============================================================================
+#  Polled rather than trigger-driven ON PURPOSE. The media_player triggers
+#  proved unreliable for the media pipeline (on_play/on_idle did not fire the
+#  way on_announcement does), so this watches the I2S speaker itself and works
+#  identically for TTS, music, chimes and timers.
+#
+#  Power-up order (masks the I2S driver-start transient):
+#     speaker starts -> ~40ms -> amp ON -> ~40ms more -> codec unmute
+#  Power-down order (lands well inside the speaker's idle timeout, so it
+#  happens before the I2S peripheral is actually torn down):
+#     speaker stops -> codec mute -> amp OFF
+#
+#  The codec mute alone did NOT fix the pops (proved on the previous build):
+#  a digital mute has no samples to zero at the instant BCLK/LRCLK start or
+#  stop, so the ES8311 output stage slews regardless. The amp is the only gate
+#  downstream of that. Switching the amp has its own (quieter) thump, so this
+#  trades a loud pop for a soft one rather than reaching true silence.
+# =============================================================================
+interval:
+  - interval: 20ms
+    then:
+      - lambda: |-
+          bool running = id(i2s_speaker)->is_running();
+          if (!running) {
+            id(spk_ticks) = 0;
+            if (id(dac_open)) {
+              id(dac_spk)->set_mute_on();
+              id(dac_open) = false;
+            }
+            if (id(amp_enable).state) { id(amp_enable).turn_off(); }
+            return;
+          }
+          if (id(spk_ticks) < 100) { id(spk_ticks)++; }
+          if (id(spk_ticks) >= 2 && !id(amp_enable).state) {
+            id(amp_enable).turn_on();
+          }
+          if (id(spk_ticks) >= 4 && !id(dac_open)) {
+            id(dac_spk)->set_mute_off();
+            id(dac_open) = true;
+          }
 
 # =============================================================================
 #  Wake word + Assist pipeline
@@ -276,13 +343,19 @@ micro_wake_word:
               then:
                 - switch.turn_off: timer_ringing
               else:
+                # Wake chime (VPE-style), fired and forgotten: Assist starts
+                # listening at once while the chime plays (full duplex). There
+                # is no echo cancellation, so the chime does land at the start
+                # of the STT audio. Waiting for it to finish first
+                # (tried) cost ~0.5 s per wake and felt sluggish; if STT
+                # ever mis-hears the first word, that wait is the fix.
                 - if:
-                    condition: { switch.is_on: wake_sound }
+                    condition: { switch.is_on: wake_chime }
                     then:
-                      - script.execute:
-                          id: play_sound
-                          priority: true
-                          sound_file: !lambda return id(snd_wake);
+                      - media_player.speaker.play_on_device_media_file:
+                          id: media_out
+                          media_file: snd_wake
+                          announcement: true
                 # Start Assist. When on_wake_word_detected is defined, the
                 # pipeline does NOT auto-start — you must start it explicitly.
                 - voice_assistant.start:
@@ -298,20 +371,17 @@ voice_assistant:
   volume_multiplier: 1.0
 
   on_client_connected:
-    # Let the I2S/API reconnect settle before letting audio back through --
-    # this is the transition that pops on HA restart if the DAC is live.
+    # Let the I2S/API reconnect settle before letting audio back through.
+    # The DAC is deliberately NOT unmuted here: the interval gate above owns
+    # the analog path now and opens it only around actual playback.
     - delay: 300ms
-    - audio_dac.mute_off:
-        id: dac_spk
     - micro_wake_word.start:
     - lambda: id(va_phase) = 1;   // idle / ready
     - script.execute: control_leds
   on_client_disconnected:
-    # Mute at the codec BEFORE tearing down voice_assistant/micro_wake_word --
-    # this is what actually stops the HA-restart pop; those two stops alone
-    # don't touch the DAC, so the amp stays live through the teardown glitch.
     - audio_dac.mute_on:
         id: dac_spk
+    - lambda: id(dac_open) = false;
     - voice_assistant.stop:
     - micro_wake_word.stop:
     - lambda: id(va_phase) = 10;  // not ready
@@ -345,22 +415,27 @@ voice_assistant:
     - script.execute: control_leds
     # Re-arm wake-word detection. micro_wake_word stops itself when it hands
     # the mic to Assist, so without this restart the device only responds once.
-    # On the shared duplex bus, the speaker keeps holding the I2S peripheral for
-    # a moment after the reply "finishes" — restart the mic too soon and its
-    # driver fails to start and gets stuck retrying. Wait out the announcement
-    # and give the bus time to release before re-acquiring it for the mic.
-    - wait_until:
-        not: { media_player.is_announcing: }
-    - delay: 300ms
-    # Force the speaker to hand back the shared I2S bus before the mic grabs it.
-    - speaker.stop: i2s_speaker
-    - delay: 200ms
-    - micro_wake_word.start:
+    # Full duplex: no need to wait for the reply to finish or for the speaker
+    # to release the bus -- the mic channel never goes away.
+    - if:
+        condition:
+          not: { micro_wake_word.is_running: }
+        then:
+          - micro_wake_word.start:
   on_error:
     - lambda: id(va_phase) = 11;  // error
     - script.execute: control_leds
     - delay: 1s
     - lambda: id(va_phase) = 1;
+    - script.execute: control_leds
+  # Re-evaluate the ring whenever the timer list changes, so the countdown
+  # appears/disappears (the "Timer" effect animates itself in between).
+  on_timer_started:
+    - script.execute: control_leds
+  on_timer_updated:
+    - script.execute: control_leds
+  on_timer_cancelled:
+    - delay: 100ms
     - script.execute: control_leds
   on_timer_finished:
     - switch.turn_on: timer_ringing
@@ -371,11 +446,15 @@ voice_assistant:
 #    muted          -> dim red, solid
 #    error (11)     -> red, solid
 #    not ready (10) -> dim orange, solid
-#    idle (1)       -> off
-#    waiting (2)    -> blue, solid
-#    listening (3)  -> blue, medium pulse
-#    thinking (4)   -> blue, fast pulse
-#    replying (5)   -> blue, bright solid
+#    idle (1)       -> off, or the timer countdown arc if a timer is set
+#    waiting (2)    -> accent colour, solid 70%
+#    listening (3)  -> same as waiting (no change when HA detects speech)
+#    thinking (4)   -> accent colour, fast pulse
+#    replying (5)   -> accent colour, bright solid
+#
+#  The four Assist phases share one user-selectable "accent" colour, exposed to
+#  HA as the "Assist Light Color" select. The red/orange states above are
+#  warnings (muted / error / not ready / timer) and are deliberately fixed.
 # =============================================================================
 light:
   - platform: esp32_rmt_led_strip
@@ -384,7 +463,7 @@ light:
     pin: ${led_pin}
     num_leds: ${led_count}
     chipset: WS2812
-    rgb_order: RGB
+    channel_colors: RGB
     default_transition_length: 150ms
     effects:
       - pulse:
@@ -399,6 +478,41 @@ light:
           max_brightness: 100%
           transition_length: 300ms
           update_interval: 16ms
+      # VPE-style timer countdown: the lit arc shrinks as the soonest timer
+      # runs down. 7 LEDs, so the last lit LED fades smoothly between steps
+      # instead of jumping a whole 1/7th at a time. A paused timer shows its
+      # remaining arc at low brightness.
+      - addressable_lambda:
+          name: "Timer"
+          update_interval: 100ms
+          lambda: |-
+            const auto &timers = id(va).get_timers();
+            bool found = false, active = false;
+            uint32_t left = 0, total = 1;
+            for (const auto &t : timers) {
+              if (t.seconds_left == 0) continue;
+              // Prefer running timers; among equals, the one ending soonest.
+              bool better = !found || (t.is_active && !active) ||
+                            (t.is_active == active && t.seconds_left < left);
+              if (better) {
+                found = true;
+                active = t.is_active;
+                left = t.seconds_left;
+                total = std::max(t.total_seconds, static_cast<uint32_t>(1));
+              }
+            }
+            Color c = active ? current_color : current_color * static_cast<uint8_t>(80);
+            const int n = it.size();
+            float lit = found ? n * std::min(1.0f, static_cast<float>(left) / total) : 0.0f;
+            // Fade order: LED index 4 goes dark first, then 5, 6, 0, 1, 2, and
+            // index 3 is the last one lit -- counter-clockwise, like a gauge
+            // running down, seen with the power plug as "down".
+            const int first_to_fade = 4;
+            for (int i = 0; i < n; i++) {
+              int rank = (i - first_to_fade + n) % n;   // 0 = fades first
+              float level = std::max(0.0f, std::min(1.0f, lit - (n - 1 - rank)));
+              it[i] = c * static_cast<uint8_t>(level * 255);
+            }
 
 script:
   # Plays a built-in sound file through the announcement pipeline.
@@ -453,40 +567,109 @@ script:
               - switch.is_off: timer_ringing
               - lambda: "return !id(mic_is_muted) && id(va_phase) == 1;"
           then:
-            - light.turn_off: status_ring
+            - if:
+                # Idle with a voice timer running -> countdown arc.
+                condition:
+                  lambda: |-
+                    for (const auto &t : id(va).get_timers())
+                      if (t.seconds_left > 0) return true;
+                    return false;
+                then:
+                  # Colour from the "Timer Light Color" select (or the Assist
+                  # colour when that's set to "Match Assist").
+                  - light.turn_on:
+                      id: status_ring
+                      red: !lambda "return id(timer_match) ? id(accent_r) : id(timer_r);"
+                      green: !lambda "return id(timer_match) ? id(accent_g) : id(timer_g);"
+                      blue: !lambda "return id(timer_match) ? id(accent_b) : id(timer_b);"
+                      brightness: 60%
+                      effect: "Timer"
+                else:
+                  - light.turn_off: status_ring
       - if:
           condition:
             and:
               - switch.is_off: timer_ringing
-              - lambda: "return !id(mic_is_muted) && id(va_phase) == 2;"
+              # Waiting (2) and hearing-you (3) look the SAME on purpose. Audio
+              # streams from the moment Assist starts; HA's speech-detected
+              # event (phase 3) arrives a beat after you start talking, and a
+              # visible change at that point made it feel like the start of
+              # the sentence had been missed. The ring now changes only when
+              # you stop talking (thinking = fast pulse).
+              - lambda: "return !id(mic_is_muted) && (id(va_phase) == 2 || id(va_phase) == 3);"
           then:
-            - light.turn_on: { id: status_ring, red: 0%, green: 40%, blue: 100%, brightness: 70%, effect: "None" }
-      - if:
-          condition:
-            and:
-              - switch.is_off: timer_ringing
-              - lambda: "return !id(mic_is_muted) && id(va_phase) == 3;"
-          then:
-            - light.turn_on: { id: status_ring, red: 0%, green: 40%, blue: 100%, brightness: 100%, effect: "Pulse Medium" }
+            - light.turn_on:
+                id: status_ring
+                red: !lambda "return id(accent_r);"
+                green: !lambda "return id(accent_g);"
+                blue: !lambda "return id(accent_b);"
+                brightness: 70%
+                effect: "None"
       - if:
           condition:
             and:
               - switch.is_off: timer_ringing
               - lambda: "return !id(mic_is_muted) && id(va_phase) == 4;"
           then:
-            - light.turn_on: { id: status_ring, red: 0%, green: 40%, blue: 100%, brightness: 100%, effect: "Pulse Fast" }
+            - light.turn_on:
+                id: status_ring
+                red: !lambda "return id(accent_r);"
+                green: !lambda "return id(accent_g);"
+                blue: !lambda "return id(accent_b);"
+                brightness: 100%
+                effect: "Pulse Fast"
       - if:
           condition:
             and:
               - switch.is_off: timer_ringing
               - lambda: "return !id(mic_is_muted) && id(va_phase) == 5;"
           then:
-            - light.turn_on: { id: status_ring, red: 0%, green: 50%, blue: 100%, brightness: 100%, effect: "None" }
+            - light.turn_on:
+                id: status_ring
+                red: !lambda "return id(accent_r);"
+                green: !lambda "return id(accent_g);"
+                blue: !lambda "return id(accent_b);"
+                brightness: 100%
+                effect: "None"
 
 # =============================================================================
 #  State, switches, controls, keys
 # =============================================================================
 globals:
+  # Accent colour for the Assist phases, written by the "Assist Light Color"
+  # select's on_value. Not restored here -- the select owns the persistence and
+  # replays it on boot; these initial values are the fallback if it ever
+  # doesn't, so they match this device's default option.
+  - id: accent_r
+    type: float
+    restore_value: false
+    initial_value: "${accent_default_r}"
+  - id: accent_g
+    type: float
+    restore_value: false
+    initial_value: "${accent_default_g}"
+  - id: accent_b
+    type: float
+    restore_value: false
+    initial_value: "${accent_default_b}"
+  # Timer countdown colour, written by the "Timer Light Color" select the same
+  # way (fallback = White, the select's default).
+  - id: timer_r
+    type: float
+    restore_value: false
+    initial_value: "1.00f"
+  - id: timer_g
+    type: float
+    restore_value: false
+    initial_value: "1.00f"
+  - id: timer_b
+    type: float
+    restore_value: false
+    initial_value: "1.00f"
+  - id: timer_match
+    type: bool
+    restore_value: false
+    initial_value: "false"
   - id: va_phase
     type: int
     restore_value: false
@@ -495,15 +678,27 @@ globals:
     type: bool
     restore_value: false
     initial_value: "false"
+  # Analog-gate bookkeeping (see the interval: block above).
+  - id: spk_ticks
+    type: int
+    restore_value: false
+    initial_value: "0"
+  - id: dac_open
+    type: bool
+    restore_value: false
+    initial_value: "false"
 
 switch:
-  # Amplifier enable (TCA9555 pin 8) — must be on to hear anything.
+  # Amplifier enable (TCA9555 pin 8). ALWAYS_OFF at boot so the analog stage
+  # is dead through power-on and through every HA reconnect -- that alone kills
+  # the reboot pops. The 20ms interval gate owns this switch during normal
+  # operation, so toggling it by hand from HA will be overridden within ~20ms.
   - platform: gpio
     id: amp_enable
     name: Amplifier
     icon: mdi:speaker
     entity_category: config
-    restore_mode: RESTORE_DEFAULT_ON
+    restore_mode: ALWAYS_OFF
     pin:
       tca9555: ioexp
       number: ${amp_ctrl}
@@ -525,7 +720,7 @@ switch:
             - script.execute:
                 id: play_sound
                 priority: true
-                sound_file: !lambda return id(snd_mute_on);
+                sound_file: !lambda return const_cast<audio::AudioFile *>(id(snd_mute_on));  # 2026.11: id() of a media file is const
       - script.execute: control_leds
     turn_off_action:
       - lambda: |-
@@ -537,16 +732,8 @@ switch:
             - script.execute:
                 id: play_sound
                 priority: true
-                sound_file: !lambda return id(snd_mute_off);
+                sound_file: !lambda return const_cast<audio::AudioFile *>(id(snd_mute_off));  # 2026.11: id() of a media file is const
       - script.execute: control_leds
-
-  - platform: template
-    id: wake_sound
-    name: Wake chime
-    icon: mdi:bullhorn
-    entity_category: config
-    optimistic: true
-    restore_mode: RESTORE_DEFAULT_ON
 
   - platform: template
     id: mute_sound
@@ -556,19 +743,26 @@ switch:
     optimistic: true
     restore_mode: RESTORE_DEFAULT_ON
 
+  # Named "Wake chime" so it re-attaches to the existing (orphaned)
+  # switch.*_wake_chime entity in HA instead of creating a new one.
+  - platform: template
+    id: wake_chime
+    name: Wake chime
+    icon: mdi:bell-ring-outline
+    entity_category: config
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_ON
+
   # Internal: rings the LED + sound when a voice timer finishes.
-  # On the shared I2S bus the alarm can't play while micro_wake_word holds the
-  # mic ("Parent bus is busy"), so stop wake-word detection for the duration of
-  # the ring and re-arm it on dismiss. While ringing, the mic is off, so the
-  # timer is dismissed with the Action key (or by toggling it from HA).
+  # Full duplex keeps wake-word detection running while the alarm plays, so
+  # saying the wake word dismisses it (see on_wake_word_detected), as do the
+  # Action key and toggling it from HA.
   - platform: template
     id: timer_ringing
     optimistic: true
     internal: true
     restore_mode: ALWAYS_OFF
     on_turn_on:
-      - micro_wake_word.stop:
-      - delay: 200ms
       - script.execute: control_leds
       - repeat:
           count: 20          # auto-dismiss after ~60 s (20 x 3 s) if no button
@@ -579,14 +773,96 @@ switch:
                   - script.execute:
                       id: play_sound
                       priority: true
-                      sound_file: !lambda return id(snd_timer);
+                      sound_file: !lambda return const_cast<audio::AudioFile *>(id(snd_timer));  # 2026.11: id() of a media file is const
                   - delay: 3s
       - switch.turn_off: timer_ringing
     on_turn_off:
+      # Cut the alarm off mid-chime; the interval gate closes the codec and
+      # drops the amp on its own once the speaker stops.
       - speaker.stop: i2s_speaker
-      - delay: 200ms
       - script.execute: control_leds
-      - micro_wake_word.start:
+
+# Ring colour for the Assist phases, changeable from HA without a reflash and
+# remembered across reboots. "Red" is offered but overlaps the muted/error
+# warning colour, so it makes those states harder to tell apart.
+select:
+  - platform: template
+    id: accent_color
+    name: Assist Light Color
+    icon: mdi:palette
+    entity_category: config
+    optimistic: true
+    restore_value: true
+    initial_option: "${accent_default}"
+    options:
+      - "Blue"
+      - "Cyan"
+      - "Green"
+      - "Yellow"
+      - "Orange"
+      - "Red"
+      - "Pink"
+      - "Purple"
+      - "White"
+    on_value:
+      then:
+        # `x` is the newly selected option. This also fires once during setup
+        # when restore_value replays the stored choice, so the globals below
+        # are correct before the first control_leds run.
+        - lambda: |-
+            float r = 0.00f, g = 0.40f, b = 1.00f;            // Blue
+            if      (x == "Cyan")   { r = 0.00f; g = 1.00f; b = 1.00f; }
+            else if (x == "Green")  { r = 0.00f; g = 1.00f; b = 0.00f; }
+            else if (x == "Yellow") { r = 1.00f; g = 1.00f; b = 0.00f; }
+            else if (x == "Orange") { r = 1.00f; g = 0.35f; b = 0.00f; }
+            else if (x == "Red")    { r = 1.00f; g = 0.00f; b = 0.00f; }
+            else if (x == "Pink")   { r = 1.00f; g = 0.10f; b = 0.55f; }
+            else if (x == "Purple") { r = 0.55f; g = 0.00f; b = 1.00f; }
+            else if (x == "White")  { r = 1.00f; g = 1.00f; b = 1.00f; }
+            id(accent_r) = r;
+            id(accent_g) = g;
+            id(accent_b) = b;
+        - script.execute: control_leds
+
+  # Colour for the idle timer-countdown arc, separate from the Assist colour
+  # so a running timer is easy to tell apart from "listening". Same palette,
+  # plus "Match Assist" to follow the select above.
+  - platform: template
+    id: timer_color
+    name: Timer Light Color
+    icon: mdi:timer-cog-outline
+    entity_category: config
+    optimistic: true
+    restore_value: true
+    initial_option: "White"
+    options:
+      - "Match Assist"
+      - "Blue"
+      - "Cyan"
+      - "Green"
+      - "Yellow"
+      - "Orange"
+      - "Red"
+      - "Pink"
+      - "Purple"
+      - "White"
+    on_value:
+      then:
+        - lambda: |-
+            float r = 1.00f, g = 1.00f, b = 1.00f;            // White
+            if      (x == "Blue")   { r = 0.00f; g = 0.40f; b = 1.00f; }
+            else if (x == "Cyan")   { r = 0.00f; g = 1.00f; b = 1.00f; }
+            else if (x == "Green")  { r = 0.00f; g = 1.00f; b = 0.00f; }
+            else if (x == "Yellow") { r = 1.00f; g = 1.00f; b = 0.00f; }
+            else if (x == "Orange") { r = 1.00f; g = 0.35f; b = 0.00f; }
+            else if (x == "Red")    { r = 1.00f; g = 0.00f; b = 0.00f; }
+            else if (x == "Pink")   { r = 1.00f; g = 0.10f; b = 0.55f; }
+            else if (x == "Purple") { r = 0.55f; g = 0.00f; b = 1.00f; }
+            id(timer_match) = (x == "Match Assist");
+            id(timer_r) = r;
+            id(timer_g) = g;
+            id(timer_b) = b;
+        - script.execute: control_leds
 
 number:
   - platform: template
