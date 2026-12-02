@@ -743,8 +743,7 @@ switch:
     optimistic: true
     restore_mode: RESTORE_DEFAULT_ON
 
-  # Named "Wake chime" so it re-attaches to the existing (orphaned)
-  # switch.*_wake_chime entity in HA instead of creating a new one.
+  # Plays the VPE wake sound when the wake word is heard.
   - platform: template
     id: wake_chime
     name: Wake chime
